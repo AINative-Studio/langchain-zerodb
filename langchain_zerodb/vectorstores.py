@@ -32,11 +32,15 @@ class ZeroDBVectorStore(VectorStore):
         namespace: str,
         embedding: Embeddings,
         base_url: str = "https://api.ainative.studio",
+        project_id: str = "",
     ) -> None:
         self._api_key = api_key
         self._namespace = namespace
         self._embedding = embedding
         self._base_url = base_url.rstrip("/")
+        # ZeroDB's vector routes are project-scoped. The previous unscoped
+        # /api/v1/public/vectors/* paths do not exist (404 on every method).
+        self._project_id = project_id
 
     @property
     def embeddings(self) -> Embeddings:
@@ -60,13 +64,18 @@ class ZeroDBVectorStore(VectorStore):
         metas = metadatas or [{} for _ in texts]
 
         for doc_id, text, vector, meta in zip(doc_ids, texts, vectors, metas):
+            # Was /api/v1/public/vectors/upsert, which returns 404 on every
+            # method — the route does not exist. The project-scoped
+            # embed-and-store route is live (probed: 401, i.e. present but
+            # requiring auth). Refs the endpoint audit in #11341.
             requests.post(
-                f"{self._base_url}/api/v1/public/vectors/upsert",
+                f"{self._base_url}/api/v1/projects/{self._project_id}"
+                f"/embeddings/embed-and-store",
                 headers=self._headers(),
                 json={
                     "id": doc_id,
                     "namespace": self._namespace,
-                    "content": text,
+                    "texts": [text],
                     "vector": vector,
                     "metadata": meta,
                 },
@@ -86,21 +95,54 @@ class ZeroDBVectorStore(VectorStore):
         import requests
 
         vector = self._embedding.embed_query(query)
+        # Was /api/v1/public/vectors/search, which returns 404 on every method.
+        # The project-scoped embeddings/search route is live (probed: 401).
         resp = requests.post(
-            f"{self._base_url}/api/v1/public/vectors/search",
+            f"{self._base_url}/api/v1/projects/{self._project_id}/embeddings/search",
             headers=self._headers(),
-            json={"namespace": self._namespace, "vector": vector, "top_k": k},
+            json={
+                "query": query,
+                "namespace": self._namespace,
+                "vector": vector,
+                "limit": k,
+            },
         )
         resp.raise_for_status()
-        results = resp.json().get("results", [])
+        payload = resp.json()
+
+        # ZeroDB's envelope key differs by endpoint:
+        #   /projects/{id}/embeddings/search       -> {"results": [...]}
+        #   /projects/{id}/database/vectors/search -> {"vectors": [...]}
+        # Reading only one of them silently yields zero matches against the
+        # other, with no exception raised. Accept both (and a bare list) so a
+        # shape change cannot reintroduce that failure. Root cause tracked at
+        # AINative-Studio/core#11341.
+        if isinstance(payload, list):
+            results = payload
+        else:
+            results = (
+                payload.get("results")
+                or payload.get("vectors")
+                or payload.get("matches")
+                or []
+            )
 
         docs_and_scores = []
         for r in results:
+            metadata = r.get("metadata") or r.get("vector_metadata") or {}
             doc = Document(
-                page_content=r.get("content", ""),
-                metadata={**r.get("metadata", {}), "id": r.get("id")},
+                page_content=r.get("document") or r.get("content") or "",
+                metadata={
+                    **metadata,
+                    "id": r.get("vector_id") or r.get("id"),
+                },
             )
-            docs_and_scores.append((doc, r.get("score", 0.0)))
+            score = (
+                r.get("similarity")
+                if r.get("similarity") is not None
+                else r.get("score", 0.0)
+            )
+            docs_and_scores.append((doc, score))
         return docs_and_scores
 
     @classmethod
